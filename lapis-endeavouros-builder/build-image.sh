@@ -14,7 +14,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: build-image.sh [plasma|gnome]
+Usage: build-image.sh [plasma|gnome|cutefish]
 
 Environment variables:
   LAPIS_REPO_URL    Pacman repo URL (default: the lapis-pkgs Pages site)
@@ -38,7 +38,7 @@ fi
 
 DE_NAME="${1:-gnome}"
 case "$DE_NAME" in
-    plasma|gnome) ;;
+    plasma|gnome|cutefish) ;;
     *) usage; exit 1 ;;
 esac
 
@@ -299,6 +299,7 @@ done
 case "$DE_NAME" in
     gnome) REQUIRED=(lapis-metapkg lapis-fingerprint fprintd lapis-dracut lapis-grub-config dracut waydroid linux-firmware-qcom linux-firmware-atheros networkmanager bluez bluez-utils openssh firefox python gnome-shell gdm plymouth pipewire pipewire-libcamera) ;;
     plasma) REQUIRED=(lapis-metapkg lapis-fingerprint fprintd lapis-dracut lapis-grub-config dracut waydroid linux-firmware-qcom linux-firmware-atheros networkmanager bluez bluez-utils openssh firefox python plasma-desktop sddm kdialog plymouth pipewire pipewire-libcamera) ;;
+    cutefish) REQUIRED=(lapis-metapkg lapis-fingerprint fprintd lapis-dracut lapis-grub-config dracut waydroid linux-firmware-qcom linux-firmware-atheros networkmanager bluez bluez-utils openssh firefox python cutefish-desktop sddm kdialog plymouth pipewire pipewire-libcamera) ;;
 esac
 for pkg in archlinuxarm-keyring endeavouros-keyring "${REQUIRED[@]}"; do
     if ! printf '%s\n' "${AVAILABLE[@]}" | grep -qx "$pkg"; then
@@ -442,6 +443,7 @@ export LAPIS_PORT_TREE="$PORT"
 install_plasma_firstboot() {
     local session_file session_name=""
     for session_file in \
+        "$ROOTFS_DIR/usr/share/wayland-sessions/cutefish-wayland.desktop" \
         "$ROOTFS_DIR/usr/share/wayland-sessions/plasma.desktop" \
         "$ROOTFS_DIR/usr/share/wayland-sessions/plasmawayland.desktop" \
         "$ROOTFS_DIR/usr/share/xsessions/plasma.desktop"
@@ -691,6 +693,23 @@ EOF
             printf '%s\n' 'KWIN_IM_SHOW_ALWAYS=1' >> "$ROOTFS_DIR/etc/environment"
         grep -q '^PLASMA_KEYBOARD_USE_QT_LAYOUTS=' "$ROOTFS_DIR/etc/environment" ||
             printf '%s\n' 'PLASMA_KEYBOARD_USE_QT_LAYOUTS=1' >> "$ROOTFS_DIR/etc/environment"
+        configure_plasma_fingerprint_pam
+        install_plasma_firstboot
+        ;;
+    cutefish)
+        enable_unit sddm.service
+        mkdir -p "$ROOTFS_DIR/etc/sddm.conf.d"
+        cat > "$ROOTFS_DIR/etc/sddm.conf.d/20-lapis-display.conf" <<'EOF'
+[General]
+InputMethod=qtvirtualkeyboard
+GreeterEnvironment=QT_SCALE_FACTOR=2,QT_IM_MODULE=qtvirtualkeyboard,QT_VIRTUALKEYBOARD_DESKTOP_DISABLE=0
+
+[Wayland]
+EnableHiDPI=false
+
+[X11]
+EnableHiDPI=false
+EOF
         configure_plasma_fingerprint_pam
         install_plasma_firstboot
         ;;

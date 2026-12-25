@@ -4,7 +4,8 @@
 #   make builder          Build the Docker builder image
 #   make plasma           Build the Plasma desktop image
 #   make gnome            Build the GNOME desktop image
-#   make all              Build both desktop images
+#   make cutefish         Build the Cutefish desktop image
+#   make all              Build all desktop images
 #   make clean            Remove generated images
 
 SHELL := /bin/bash
@@ -30,7 +31,7 @@ BUILD_GIT_REV ?= $(shell git rev-parse --short HEAD 2>/dev/null || true)
 LAPIS_REPO_URL ?=
 LAPIS_REPO_NAME ?=
 
-.PHONY: help builder plasma gnome all clean check-docker
+.PHONY: help builder plasma gnome cutefish all clean check-docker
 
 help:
 	@echo "EndeavourOS lapis image builder"
@@ -39,7 +40,8 @@ help:
 	@echo "  builder   Build the Docker builder image"
 	@echo "  plasma    Build the Plasma desktop image"
 	@echo "  gnome     Build the GNOME desktop image"
-	@echo "  all       Build both desktop images"
+	@echo "  cutefish  Build the Cutefish desktop image"
+	@echo "  all       Build all desktop images"
 	@echo "  clean     Remove generated images"
 	@echo
 	@echo "Environment variables:"
@@ -59,10 +61,10 @@ builder: check-docker
 $(IMAGES_DIR):
 	mkdir -p $(IMAGES_DIR)
 
-plasma gnome: builder $(IMAGES_DIR)
+plasma gnome cutefish: builder $(IMAGES_DIR)
 	$(DOCKER_RUN) $@
 
-all: plasma gnome
+all: plasma gnome cutefish
 
 clean:
 	rm -rf $(IMAGES_DIR)/*
