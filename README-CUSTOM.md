@@ -13,6 +13,10 @@ All changes are staged generically via `lapis-endeavouros-builder/stage-custom-t
   - Key 14 (`148`) → `chvt 1` (return to Plasma even if frozen)
   - Key 15 (`149`) → `chvt 3` (switch to TTY3 even at SDDM login / lock screen)
 - **HiDPI TTY console font:** `FONT=solar24x32` in `/etc/vconsole.conf`.
+- **Adreno 750 (`msm`) GPU monitoring for System Monitor (`ksystemstats`):**
+  - Custom plugin at `/usr/local/lib/qt6/plugins/ksystemstats/ksystemstats_plugin_gpu.so` (source in `lapis-endeavouros-builder/src/ksystemstats-adreno/`), loaded via `/etc/systemd/user/plasma-ksystemstats.service.d/adreno-gpu.conf`.
+  - Reports live GPU usage (`drm-engine-gpu`), memory used/total (`drm-resident-memory` / `drm-total-memory`), core clock (`devfreq/3d00000.gpu/cur_freq`), and temperature (`gpuss*-thermal`).
+- **Auto-brightness default:** off by default with the full 15-point Android curve still seeded (re-enable anytime with `lapis-kwin-autobright on` or Display Settings).
 - **Auth polish:**
   - SDDM boot screen uses **password only** (no fingerprint button on boot).
   - `sudo` supports **fingerprint** with password fallback (`timeout=10`).

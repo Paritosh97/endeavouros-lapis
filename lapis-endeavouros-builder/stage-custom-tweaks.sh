@@ -19,7 +19,8 @@ chmod 0755 \
     "$ROOTFS_DIR/usr/local/bin/tb520fu-hotkeys" \
     "$ROOTFS_DIR/usr/local/bin/lapis-verify-pin" \
     "$ROOTFS_DIR/usr/local/bin/lapis-set-pin" \
-    "$ROOTFS_DIR/usr/lib/dri/vpu_drv_video.so" 2>/dev/null || true
+    "$ROOTFS_DIR/usr/lib/dri/vpu_drv_video.so" \
+    "$ROOTFS_DIR/usr/local/lib/qt6/plugins/ksystemstats/ksystemstats_plugin_gpu.so" 2>/dev/null || true
 
 # 2. Enable TB520FU top-row hotkey & VT-switch daemon at boot
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
@@ -102,6 +103,21 @@ p = Path(sys.argv[1])
 text = p.read_text(encoding="utf-8")
 old = "            y: (mainBlock.userList.y + mainStack.y)/2 - height/2"
 new = "            y: lockScreenRoot.uiVisible ? Math.max(Kirigami.Units.gridUnit, (mainBlock.userList.y + mainStack.y) / 2 - height / 2) : lockScreenRoot.height * 0.24 - height / 2"
+if old in text:
+    p.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+fi
+
+# 8. Default auto-brightness OFF while still seeding the full 15-point Android curve
+AUTOBRIGHT="$ROOTFS_DIR/usr/bin/lapis-kwin-autobright"
+if [[ -f "$AUTOBRIGHT" ]]; then
+    python3 - "$AUTOBRIGHT" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+old = '        if "automaticBrightness" not in entry:\n            entry["automaticBrightness"] = True'
+new = '        if "automaticBrightness" not in entry:\n            entry["automaticBrightness"] = False'
 if old in text:
     p.write_text(text.replace(old, new, 1), encoding="utf-8")
 PY

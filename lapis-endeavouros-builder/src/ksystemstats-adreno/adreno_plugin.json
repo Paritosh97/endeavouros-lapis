@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Lapis Adreno GPU Plugin"
+            }
+        ],
+        "Description": "Provides Adreno GPU usage, frequency, memory, and temperature sensors via DRM fdinfo and devfreq",
+        "Name": "Adreno GPU"
+    }
+}
