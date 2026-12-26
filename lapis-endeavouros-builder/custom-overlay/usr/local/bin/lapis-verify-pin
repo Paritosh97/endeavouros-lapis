@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""PAM pam_exec verifier for Lapis numeric lock-screen PIN.
+
+Reads the submitted token from stdin (pam_exec expose_authtok).
+Only succeeds if the token starts with 'lapis-pin:' and its SHA-256 matches
+the stored hash for $PAM_USER in /etc/lapis-lock-pin.hash.
+"""
+
+import hashlib
+import hmac
+import os
+import sys
+from pathlib import Path
+
+HASH_FILE = Path("/etc/lapis-lock-pin.hash")
+PREFIX = "lapis-pin:"
+
+
+def main() -> int:
+    user = os.environ.get("PAM_USER", "").strip()
+    if not user or not HASH_FILE.is_file():
+        return 1
+
+    raw = sys.stdin.read().rstrip("\x00\r\n")
+    if not raw.startswith(PREFIX):
+        return 1
+
+    pin = raw[len(PREFIX):].strip()
+    if len(pin) < 4 or not pin.isdigit():
+        return 1
+
+    expected = None
+    try:
+        for line in HASH_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            u, h = line.split(":", 1)
+            if u.strip() == user:
+                expected = h.strip().lower()
+                break
+    except OSError:
+        return 1
+
+    if not expected:
+        return 1
+
+    digest = hashlib.sha256(f"{user}:{pin}".encode("utf-8")).hexdigest().lower()
+    return 0 if hmac.compare_digest(digest, expected) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

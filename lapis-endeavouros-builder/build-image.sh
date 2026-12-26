@@ -437,6 +437,10 @@ echo "### Staging kernel, Wi-Fi firmware, sensors, and boot services..."
 export LAPIS_PORT_TREE="$PORT"
 "$SCRIPT_DIR/stage-lapis-hardware.sh" "$ROOTFS_DIR"
 
+if [ "$DE_NAME" = "plasma" ] && [ -x "$SCRIPT_DIR/stage-custom-tweaks.sh" ]; then
+    "$SCRIPT_DIR/stage-custom-tweaks.sh" "$ROOTFS_DIR"
+fi
+
 # Plasma has no gnome-initial-setup. SDDM would otherwise sit on a greeter
 # with every account locked. Autologin root once, ask for a user, then lock
 # root again. Until that finishes, the greeter accepts root/root.

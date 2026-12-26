@@ -1,0 +1,20 @@
+{
+  "KPlugin": {
+    "Id": "org.lapis.deskflow-osk",
+    "Name": "Deskflow keyboard",
+    "Description": "Hide the on-screen keyboard while Deskflow is connected",
+    "Icon": "input-keyboard",
+    "Authors": [
+      {
+        "Name": "Lapis"
+      }
+    ],
+    "Category": "System Information",
+    "License": "GPL-2.0-only",
+    "Version": "1.0"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-Plasma-NotificationArea": "true",
+  "X-Plasma-NotificationAreaCategory": "Hardware"
+}

@@ -1,0 +1,18 @@
+{
+  "KPlugin": {
+    "Id": "lapis-split-screen",
+    "Name": "Lapis Split Screen",
+    "Description": "Tiles the active window and previously focused window side by side.",
+    "Icon": "view-split-left-right",
+    "Authors": [
+      {
+        "Name": "Local"
+      }
+    ],
+    "License": "GPL-2.0-only",
+    "Version": "1.0"
+  },
+  "KPackageStructure": "KWin/Script",
+  "X-Plasma-API": "javascript",
+  "X-Plasma-MainScript": "code/main.js"
+}

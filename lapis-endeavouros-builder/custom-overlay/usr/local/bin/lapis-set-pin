@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Set or update the numeric lock-screen PIN hash for a user."""
+
+import getpass
+import grp
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+HASH_FILE = Path("/etc/lapis-lock-pin.hash")
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("Run with sudo: sudo lapis-set-pin [username]", file=sys.stderr)
+        return 1
+
+    user = sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("SUDO_USER") or "")
+    if not user:
+        print("Usage: sudo lapis-set-pin <username>", file=sys.stderr)
+        return 1
+    print(f"Setting lock-screen PIN for user '{user}' (min 4 digits).")
+
+    pin = getpass.getpass("New PIN (digits only): ").strip()
+    if len(pin) < 4 or not pin.isdigit():
+        print("Invalid PIN: enter at least 4 digits (0-9).", file=sys.stderr)
+        return 1
+
+    confirm = getpass.getpass("Confirm PIN: ").strip()
+    if pin != confirm:
+        print("PINs did not match.", file=sys.stderr)
+        return 1
+
+    digest = hashlib.sha256(f"{user}:{pin}".encode("utf-8")).hexdigest()
+    entries: dict[str, str] = {}
+    if HASH_FILE.is_file():
+        for line in HASH_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and ":" in line:
+                u, h = line.split(":", 1)
+                entries[u.strip()] = h.strip()
+    entries[user] = digest
+
+    content = "".join(f"{u}:{h}\n" for u, h in sorted(entries.items()))
+    HASH_FILE.write_text(content, encoding="utf-8")
+    # kscreenlocker_worker runs pam_exec as the logged-in user (euid=1001),
+    # so group-read (0640 root:<user>) is required for PIN verification.
+    try:
+        gid = grp.getgrnam(user).gr_gid
+        os.chown(HASH_FILE, 0, gid)
+    except KeyError:
+        pass
+    os.chmod(HASH_FILE, 0o640)
+    print(f"Updated lock-screen PIN for '{user}'.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

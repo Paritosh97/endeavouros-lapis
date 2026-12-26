@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Lightweight hotkey daemon for the Lenovo TB520FU Keyboard.
+
+Reads ONLY the 'Lenovo TB520FU Keyboard' input device (never grabs it and
+never touches the touchpad). Runs as a system service so TTY switching
+(chvt 2 / chvt 3) works even at the SDDM login screen, lock screen, or if
+KDE/Plasma is frozen.
+
+Mappings:
+  Key 10 (372 / KEY_FULL_SCREEN) -> emits F13 (bind to Maximize Window in KDE)
+  Key 11 (202 / KEY_PROG3)       -> emits F14 (bind to Lapis Split Screen in KDE)
+  Key 12 (203 / KEY_PROG4)       -> emits F15 (bind to Lapis Switch Moonlight in KDE)
+  Key 14 (148 / KEY_PROG1)       -> chvt 2 (return to SDDM / Plasma)
+  Key 15 (149 / KEY_PROG2)       -> chvt 3 (switch to TTY3)
+"""
+
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import time
+
+TARGET_NAME = "Lenovo TB520FU Keyboard"
+
+# Linux input event constants
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_REPORT = 0x00
+
+KEY_F13 = 183
+KEY_F14 = 184
+KEY_F15 = 185
+
+# TB520FU top-row numeric keycodes
+KEY_MAP_EMIT = {
+    372: KEY_F13,  # Key 10: Full Screen
+    202: KEY_F14,  # Key 11: Split Screen
+    203: KEY_F15,  # Key 12: Device Collaboration
+}
+
+KEY_MAP_CHVT = {
+    148: "1",  # Key 14: Lenovo Smart Key -> return to Plasma (VT1)
+    149: "3",  # Key 15: App to Customize -> switch to TTY3 (VT3)
+}
+
+# uinput ioctl numbers (Linux 64-bit / aarch64)
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+
+EVENT_FMT = "llHHI"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+
+def find_keyboard_path() -> str | None:
+    for name_file in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(name_file, "r", encoding="utf-8") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name == TARGET_NAME:
+            ev_name = name_file.split("/")[4]  # eventN
+            path = f"/dev/input/{ev_name}"
+            if os.path.exists(path):
+                return path
+    return None
+
+
+def create_uinput() -> int:
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+    fcntl.ioctl(fd, UI_SET_EVBIT, EV_SYN)
+    for out_code in KEY_MAP_EMIT.values():
+        fcntl.ioctl(fd, UI_SET_KEYBIT, out_code)
+
+    # struct uinput_setup { struct input_id id; char name[80]; __u32 ff_effects_max; };
+    # input_id: bustype=BUS_VIRTUAL(0x06), vendor=0x17ef, product=0x61bb, version=1
+    setup = struct.pack(
+        "HHHH80sI",
+        0x06,
+        0x17EF,
+        0x61BB,
+        1,
+        b"TB520FU Hotkeys",
+        0,
+    )
+    fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(0.2)
+    return fd
+
+
+def emit_key(ufd: int, code: int, value: int) -> None:
+    now = time.time()
+    sec = int(now)
+    usec = int((now - sec) * 1_000_000)
+    os.write(ufd, struct.pack(EVENT_FMT, sec, usec, EV_KEY, code, value))
+    os.write(ufd, struct.pack(EVENT_FMT, sec, usec, EV_SYN, SYN_REPORT, 0))
+
+
+def run() -> None:
+    ufd = create_uinput()
+    print("tb520fu-hotkeys: uinput device created", flush=True)
+    try:
+        while True:
+            path = find_keyboard_path()
+            if not path:
+                time.sleep(2.0)
+                continue
+
+            print(f"tb520fu-hotkeys: listening on {path} ({TARGET_NAME})", flush=True)
+            kfd = -1
+            try:
+                kfd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                while True:
+                    r, _, _ = select.select([kfd], [], [], 2.0)
+                    if not r:
+                        if not os.path.exists(path):
+                            break
+                        continue
+                    data = os.read(kfd, EVENT_SIZE * 32)
+                    if not data:
+                        break
+                    for off in range(0, len(data) - (len(data) % EVENT_SIZE), EVENT_SIZE):
+                        _, _, typ, code, val = struct.unpack_from(EVENT_FMT, data, off)
+                        if typ != EV_KEY:
+                            continue
+                        if code in KEY_MAP_EMIT and val in (0, 1):
+                            emit_key(ufd, KEY_MAP_EMIT[code], val)
+                        elif code in KEY_MAP_CHVT and val == 1:
+                            vt = KEY_MAP_CHVT[code]
+                            print(f"tb520fu-hotkeys: keycode {code} -> chvt {vt}", flush=True)
+                            subprocess.Popen(
+                                ["/usr/bin/chvt", vt],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+            except OSError as exc:
+                print(f"tb520fu-hotkeys: device reset ({exc}), reconnecting", flush=True)
+            finally:
+                if kfd >= 0:
+                    try:
+                        os.close(kfd)
+                    except OSError:
+                        pass
+            time.sleep(1.0)
+    finally:
+        try:
+            fcntl.ioctl(ufd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(ufd)
+
+
+if __name__ == "__main__":
+    run()

@@ -1,0 +1,15 @@
+{
+  "KPlugin": {
+    "Id": "org.lapis.tailscale-toggle",
+    "Name": "Tailscale",
+    "Description": "Connect or disconnect Tailscale from the panel",
+    "Icon": "network-vpn",
+    "Category": "Online Services",
+    "License": "GPL-2.0-only",
+    "Version": "1.0"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-Plasma-NotificationArea": "true",
+  "X-Plasma-NotificationAreaCategory": "Communications"
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Launch Moonlight
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/moonlight
+Restart=no
