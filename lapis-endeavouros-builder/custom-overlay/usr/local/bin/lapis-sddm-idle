@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Auto-poweroff if sitting idle at the login screen on battery."""
+
+import subprocess
+import time
+
+TIMEOUT_SEC = 300  # 5 minutes
+POLL_SEC = 15
+BAT_STATUS_PATH = "/sys/class/power_supply/qcom-battmgr-bat/status"
+
+
+def is_discharging() -> bool:
+    try:
+        with open(BAT_STATUS_PATH, encoding="ascii") as f:
+            return f.read().strip() == "Discharging"
+    except OSError:
+        return False
+
+
+def has_real_session() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["loginctl", "list-sessions", "--no-legend"],
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Fail safe: do not power off if loginctl cannot be queried
+        return True
+
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        sid = parts[0]
+        try:
+            info = subprocess.check_output(
+                ["loginctl", "show-session", sid, "-p", "Class", "-p", "Type", "-p", "State"],
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        kv = {}
+        for row in info.splitlines():
+            if "=" in row:
+                k, v = row.split("=", 1)
+                kv[k.strip()] = v.strip()
+        if (
+            kv.get("Class") == "user"
+            and kv.get("Type") in ("wayland", "x11", "tty")
+            and kv.get("State") in ("active", "online")
+        ):
+            return True
+    return False
+
+
+def main() -> None:
+    idle_sec = 0
+    while True:
+        time.sleep(POLL_SEC)
+        if has_real_session() or not is_discharging():
+            idle_sec = 0
+            continue
+        idle_sec += POLL_SEC
+        if idle_sec >= TIMEOUT_SEC:
+            print(
+                f"lapis-sddm-idle: no user login on battery for {idle_sec}s; powering off",
+                flush=True,
+            )
+            subprocess.run(["systemctl", "poweroff"], check=False)
+            idle_sec = 0
+
+
+if __name__ == "__main__":
+    main()

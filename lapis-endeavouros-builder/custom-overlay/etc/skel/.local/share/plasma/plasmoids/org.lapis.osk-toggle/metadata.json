@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Lapis"
+            }
+        ],
+        "Description": "One-tap toggle to show or hide the on-screen keyboard (works in RNote and XWayland apps)",
+        "Icon": "input-keyboard-virtual",
+        "Id": "org.lapis.osk-toggle",
+        "Name": "On-Screen Keyboard Toggle"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

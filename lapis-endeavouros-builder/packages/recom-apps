@@ -19,3 +19,7 @@ aspell
 qbittorrent
 lmms
 moonlight-qt
+vlc-plugin-ffmpeg
+vlc-plugin-freetype
+vlc-plugin-ass
+vlc-plugin-dca

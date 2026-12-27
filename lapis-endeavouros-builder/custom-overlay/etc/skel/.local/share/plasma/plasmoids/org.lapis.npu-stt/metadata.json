@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Lapis"
+            }
+        ],
+        "Description": "Offline speech-to-text dictation running strictly on the SM8650 Hexagon HTP v75 NPU",
+        "Icon": "audio-input-microphone",
+        "Id": "org.lapis.npu-stt",
+        "Name": "NPU Dictation"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto-poweroff if idle at SDDM login screen on battery (5 min)
+After=systemd-logind.service sddm.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/lapis-sddm-idle
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

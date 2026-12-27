@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Suspend Plasma's automatic keyboard while the folio keyboard is attached,
+Deskflow is connected (when the taskbar toggle is enabled), or a microphone
+recording is active."""
+
+import os
+import signal
+import subprocess
+
+from gi.repository import Gio, GLib
+try:
+    from gi.repository import GLibUnix
+except ImportError:
+    GLibUnix = None
+
+INTERFACE = "org.kde.kwin.VirtualKeyboard"
+MODE_NEVER = 0
+MODE_AUTO = 1
+
+
+def deskflow_connected(proc="/proc", net="/proc/net"):
+    """Return True when a Deskflow core process owns an established TCP socket."""
+    inodes = set()
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return False
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid_dir = os.path.join(proc, name)
+        try:
+            with open(os.path.join(pid_dir, "comm"), encoding="utf-8", errors="replace") as comm_file:
+                if comm_file.read().strip() != "deskflow-core":
+                    continue
+            fd_dir = os.path.join(pid_dir, "fd")
+            for fd in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inodes.add(target[8:-1])
+        except OSError:
+            continue
+    if not inodes:
+        return False
+    for table in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(net, table), encoding="utf-8", errors="replace") as tcp_file:
+                next(tcp_file, None)
+                for line in tcp_file:
+                    fields = line.split()
+                    # fields[3] is the TCP state (01 = ESTABLISHED), fields[9] the socket inode.
+                    if len(fields) > 9 and fields[3] == "01" and fields[9] in inodes:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def mic_recording():
+    """Return True when an application is actively recording from a microphone."""
+    try:
+        out = subprocess.check_output(
+            ["pactl", "list", "source-outputs", "short"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(out.strip())
+
+
+def setting_path():
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(config, "lapis", "deskflow-hide-osk")
+
+
+def deskflow_hide_enabled():
+    try:
+        with open(setting_path(), encoding="utf-8") as setting:
+            return setting.read().strip().lower() not in ("0", "off", "false", "no", "disabled")
+    except OSError:
+        return True
+
+
+class Controller:
+    def __init__(self, devices):
+        self.devices = devices
+        self.bus = None
+        self.owner = None
+        self.previous = None
+        self.previous_active = False
+
+    def appeared(self, bus, name, owner):
+        self.bus = bus
+        self.owner = owner
+        self.sync()
+
+    def vanished(self, bus, name):
+        self.owner = None
+
+    def property_call(self, method, args):
+        return self.bus.call_sync(
+            self.owner, "/VirtualKeyboard", "org.freedesktop.DBus.Properties",
+            method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+
+    def get_property(self, name):
+        value = self.property_call("Get", GLib.Variant("(ss)", (INTERFACE, name))).unpack()[0]
+        return value.unpack() if hasattr(value, "unpack") else value
+
+    def set_property(self, name, signature, value):
+        self.property_call("Set", GLib.Variant(
+            "(ssv)", (INTERFACE, name, GLib.Variant(signature, value))))
+
+    def sync(self, *_args, stopping=False):
+        if not self.owner:
+            return GLib.SOURCE_CONTINUE
+        self.devices.seek(0)
+        attached = not stopping and 'Name="Lenovo TB520FU Keyboard"' in self.devices.read()
+        deskflow = not stopping and deskflow_hide_enabled() and deskflow_connected()
+        recording = not stopping and not attached and not deskflow and mic_recording()
+        hide = attached or deskflow or recording
+        try:
+            mode = self.get_property("mode")
+            if hide:
+                if self.get_property("active"):
+                    self.set_property("active", "b", False)
+                    self.previous_active = not recording
+                if mode != MODE_NEVER:
+                    self.set_property("mode", "i", MODE_NEVER)
+                    self.previous = mode
+            else:
+                if mode == MODE_NEVER:
+                    restore = self.previous if self.previous not in (None, MODE_NEVER) else MODE_AUTO
+                    self.set_property("mode", "i", restore)
+                self.previous = None
+                if self.previous_active:
+                    self.set_property("active", "b", True)
+                    self.previous_active = False
+        except GLib.Error as exc:
+            print(f"KWin keyboard update failed: {exc}", flush=True)
+        return GLib.SOURCE_CONTINUE
+
+    def tick(self):
+        return self.sync()
+
+
+def main():
+    desktop = os.getenv("XDG_CURRENT_DESKTOP", "").upper()
+    if desktop and "KDE" not in desktop and "PLASMA" not in desktop:
+        return
+    loop = GLib.MainLoop()
+    with open("/proc/bus/input/devices", encoding="utf-8", errors="replace") as devices:
+        controller = Controller(devices)
+        # input_proc_devices_poll signals readable on registration/removal.
+        GLib.io_add_watch(devices.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, controller.sync)
+        Gio.bus_watch_name(Gio.BusType.SESSION, "org.kde.KWin",
+                           Gio.BusNameWatcherFlags.NONE, controller.appeared, controller.vanished)
+        # Deskflow connections, recording state, and the taskbar setting change outside KWin's signals.
+        GLib.timeout_add(750, controller.tick)
+        add_signal = GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            add_signal(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+        try:
+            loop.run()
+        finally:
+            controller.sync(stopping=True)
+
+
+if __name__ == "__main__":
+    main()

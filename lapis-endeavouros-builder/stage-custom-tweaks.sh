@@ -19,13 +19,18 @@ chmod 0755 \
     "$ROOTFS_DIR/usr/local/bin/tb520fu-hotkeys" \
     "$ROOTFS_DIR/usr/local/bin/lapis-verify-pin" \
     "$ROOTFS_DIR/usr/local/bin/lapis-set-pin" \
+    "$ROOTFS_DIR/usr/local/bin/lapis-sddm-idle" \
+    "$ROOTFS_DIR/usr/local/bin/lapis-osk-sync" \
+    "$ROOTFS_DIR/usr/local/bin/lapis-npu-stt" \
     "$ROOTFS_DIR/usr/lib/dri/vpu_drv_video.so" \
     "$ROOTFS_DIR/usr/local/lib/qt6/plugins/ksystemstats/ksystemstats_plugin_gpu.so" 2>/dev/null || true
 
-# 2. Enable TB520FU top-row hotkey & VT-switch daemon at boot
+# 2. Enable TB520FU top-row hotkey & VT-switch daemon and SDDM battery idle poweroff at boot
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/tb520fu-hotkeys.service \
     "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants/tb520fu-hotkeys.service"
+ln -sf /etc/systemd/system/lapis-sddm-idle.service \
+    "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants/lapis-sddm-idle.service"
 
 # 3. Large HiDPI console font (readable on 2944x1840 panel)
 if [[ -f "$ROOTFS_DIR/etc/vconsole.conf" ]]; then

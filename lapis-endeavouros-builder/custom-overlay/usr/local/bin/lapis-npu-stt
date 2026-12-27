@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""System-wide live streaming Speech-to-Text strictly on the SM8650 Hexagon HTP v75 NPU.
+
+Uses NVIDIA Nemotron 3.5 ASR Streaming 0.6B (320ms chunks) via sherpa-onnx QNN.
+Loads on demand when dictation starts and frees all NPU/RAM resources when stopped.
+No CPU model fallback is ever performed. Silent during normal operation (errors only).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import queue
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+QAIRT_ROOT = Path.home() / ".local/opt/qairt"
+STREAM_BIN = QAIRT_ROOT / "sherpa/lapis-npu-stream"
+SHIM_SO = QAIRT_ROOT / "libfastrpc_shim.so"
+MODEL_DIR = (
+    Path.home()
+    / ".local/share/lapis-npu-stt/models"
+    / "sherpa-onnx-qnn-SM8650-binary-nemotron-3.5-asr-streaming-0.6b-320ms"
+)
+ENCODER_BIN = MODEL_DIR / "encoder.bin"
+DECODER_BIN = MODEL_DIR / "decoder.bin"
+JOINER_BIN = MODEL_DIR / "joiner.bin"
+TOKENS_TXT = MODEL_DIR / "tokens.txt"
+BACKEND_LIB = QAIRT_ROOT / "usr/lib/libQnnHtp.so"
+SYSTEM_LIB = QAIRT_ROOT / "usr/lib/libQnnSystem.so"
+
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+PID_FILE = RUN_DIR / "lapis-npu-stt.pid"
+STATE_FILE = RUN_DIR / "lapis-npu-stt.state"
+LOG_FILE = RUN_DIR / "lapis-npu-stt.log"
+ERR_LOG_FILE = RUN_DIR / "lapis-npu-stt.err"
+WORKER_ERR_FILE = RUN_DIR / "lapis-npu-stt.worker.err"
+
+# Linux uinput constants
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_REPORT = 0x00
+BUS_USB = 0x03
+
+KEY_BACKSPACE = 14
+KEY_ENTER = 28
+KEY_LEFTCTRL = 29
+KEY_LEFTSHIFT = 42
+KEY_V = 47
+KEY_SPACE = 57
+
+# US-QWERTY character -> (keycode, needs_shift)
+CHAR_MAP: dict[str, tuple[int, bool]] = {
+    "a": (30, False), "b": (48, False), "c": (46, False), "d": (32, False),
+    "e": (18, False), "f": (33, False), "g": (34, False), "h": (35, False),
+    "i": (23, False), "j": (36, False), "k": (37, False), "l": (38, False),
+    "m": (50, False), "n": (49, False), "o": (24, False), "p": (25, False),
+    "q": (16, False), "r": (19, False), "s": (31, False), "t": (20, False),
+    "u": (22, False), "v": (47, False), "w": (17, False), "x": (45, False),
+    "y": (21, False), "z": (44, False),
+    "1": (2, False), "2": (3, False), "3": (4, False), "4": (5, False),
+    "5": (6, False), "6": (7, False), "7": (8, False), "8": (9, False),
+    "9": (10, False), "0": (11, False),
+    " ": (57, False), "\n": (28, False),
+    "-": (12, False), "=": (13, False), "[": (26, False), "]": (27, False),
+    ";": (39, False), "'": (40, False), "`": (41, False), "\\": (43, False),
+    ",": (51, False), ".": (52, False), "/": (53, False),
+    "!": (2, True), "@": (3, True), "#": (4, True), "$": (5, True),
+    "%": (6, True), "^": (7, True), "&": (8, True), "*": (9, True),
+    "(": (10, True), ")": (11, True), "_": (12, True), "+": (13, True),
+    "{": (26, True), "}": (27, True), ":": (39, True), '"': (40, True),
+    "~": (41, True), "|": (43, True), "<": (51, True), ">": (52, True),
+    "?": (53, True),
+}
+for _ch in "abcdefghijklmnopqrstuvwxyz":
+    CHAR_MAP[_ch.upper()] = (CHAR_MAP[_ch][0], True)
+
+
+def notify_error(body: str) -> None:
+    try:
+        subprocess.run(
+            [
+                "notify-send",
+                "-a",
+                "NPU Dictation",
+                "-t",
+                "4000",
+                "-h",
+                "string:x-canonical-private-synchronous:lapis-npu-stt",
+                "NPU Dictation Error",
+                body[:200],
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
+def log_line(msg: str) -> None:
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as lf:
+            lf.write(f"[{time.strftime('%F %T')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def hide_osk_now() -> None:
+    try:
+        subprocess.Popen(
+            [
+                "qdbus6",
+                "org.kde.KWin",
+                "/VirtualKeyboard",
+                "org.freedesktop.DBus.Properties.Set",
+                "org.kde.kwin.VirtualKeyboard",
+                "active",
+                "false",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+class UnbufferedLineReader:
+    """Line reader over a raw fd safe to use with select.select()."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.buf = bytearray()
+        self.eof = False
+
+    def read_line(self, timeout: float = 0.1) -> bytes | None:
+        """Return one line (including trailing newline) or partial EOF tail.
+
+        Returns b"" on EOF (once buffer is drained), or None on timeout.
+        """
+        nl = self.buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self.buf[: nl + 1])
+            del self.buf[: nl + 1]
+            return line
+        if self.eof:
+            if self.buf:
+                line = bytes(self.buf)
+                self.buf.clear()
+                return line
+            return b""
+
+        rlist, _, _ = select.select([self.fd], [], [], timeout)
+        if not rlist:
+            return None
+
+        chunk = os.read(self.fd, 4096)
+        if not chunk:
+            self.eof = True
+            if self.buf:
+                line = bytes(self.buf)
+                self.buf.clear()
+                return line
+            return b""
+
+        self.buf.extend(chunk)
+        nl = self.buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self.buf[: nl + 1])
+            del self.buf[: nl + 1]
+            return line
+        return None
+
+
+def write_state(state: str) -> None:
+    try:
+        STATE_FILE.write_text(state + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_pid(path: Path = PID_FILE) -> int | None:
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        path.unlink(missing_ok=True)
+        return None
+    return pid
+
+
+def get_status() -> str:
+    try:
+        st = STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        st = "idle"
+    if read_pid(PID_FILE) is not None:
+        return st if st in ("recording", "transcribing") else "recording"
+    return "idle"
+
+
+def npu_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["LD_PRELOAD"] = str(SHIM_SO)
+    env["LD_LIBRARY_PATH"] = f"{QAIRT_ROOT}/usr/lib:{QAIRT_ROOT}/usr/lib/aarch64-linux-gnu"
+    env["ADSP_LIBRARY_PATH"] = "/usr/lib/dsp/cdsp"
+    env["DSP_LIBRARY_PATH"] = "/usr/lib/dsp/cdsp"
+    return env
+
+
+def verify_components() -> None:
+    for required in (
+        STREAM_BIN,
+        SHIM_SO,
+        ENCODER_BIN,
+        DECODER_BIN,
+        JOINER_BIN,
+        TOKENS_TXT,
+        BACKEND_LIB,
+        SYSTEM_LIB,
+    ):
+        if not required.exists():
+            raise RuntimeError(f"Missing NPU STT component: {required}")
+
+
+def stream_cmd() -> list[str]:
+    return [
+        str(STREAM_BIN),
+        "--provider=qnn",
+        "--model-type=nemo_transducer",
+        "--enable-endpoint=0",
+        f"--transducer.qnn-backend-lib={BACKEND_LIB}",
+        f"--transducer.qnn-system-lib={SYSTEM_LIB}",
+        f"--transducer.qnn-context-binary={ENCODER_BIN},{DECODER_BIN},{JOINER_BIN}",
+        f"--tokens={TOKENS_TXT}",
+    ]
+
+
+def normalize_text(raw: str) -> str:
+    # Collapse double spaces emitted around punctuation by Nemotron 3.5.
+    text = re.sub(r"[ \t]{2,}", " ", raw)
+    return text.lstrip()
+
+
+class UInputTyper:
+    """Persistent /dev/uinput virtual keyboard for live low-latency typing."""
+
+    def __init__(self) -> None:
+        self.fd: int | None = None
+        self.created_at = 0.0
+        self._ready = False
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return
+        try:
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            used_keys = {KEY_BACKSPACE, KEY_ENTER, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V, KEY_SPACE}
+            for kc, _ in CHAR_MAP.values():
+                used_keys.add(kc)
+            for kc in used_keys:
+                fcntl.ioctl(fd, UI_SET_KEYBIT, kc)
+            uidev = struct.pack(
+                "80sHHHHI" + "i" * (4 * 64),
+                b"Lapis NPU STT Virtual Keyboard",
+                BUS_USB,
+                0x1D6B,
+                0x0104,
+                1,
+                0,
+                *([0] * (4 * 64)),
+            )
+            os.write(fd, uidev)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            self.fd = fd
+            self.created_at = time.monotonic()
+        except OSError:
+            os.close(fd)
+
+    def _wait_ready(self) -> None:
+        if self._ready or self.fd is None:
+            return
+        remaining = 0.15 - (time.monotonic() - self.created_at)
+        if remaining > 0:
+            time.sleep(remaining)
+        self._ready = True
+
+    def _emit(self, code: int, value: int) -> None:
+        assert self.fd is not None
+        os.write(self.fd, struct.pack("llHHi", 0, 0, EV_KEY, code, value))
+        os.write(self.fd, struct.pack("llHHi", 0, 0, EV_SYN, SYN_REPORT, 0))
+
+    def _tap(self, code: int, shift: bool = False) -> None:
+        if shift:
+            self._emit(KEY_LEFTSHIFT, 1)
+            time.sleep(0.002)
+        self._emit(code, 1)
+        time.sleep(0.002)
+        self._emit(code, 0)
+        if shift:
+            time.sleep(0.002)
+            self._emit(KEY_LEFTSHIFT, 0)
+        time.sleep(0.003)
+
+    def _paste_chunk(self, chunk: str) -> None:
+        subprocess.run(
+            [
+                "qdbus6",
+                "org.kde.klipper",
+                "/klipper",
+                "org.kde.klipper.klipper.setClipboardContents",
+                chunk,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        time.sleep(0.02)
+        self._emit(KEY_LEFTCTRL, 1)
+        self._emit(KEY_V, 1)
+        time.sleep(0.01)
+        self._emit(KEY_V, 0)
+        self._emit(KEY_LEFTCTRL, 0)
+        time.sleep(0.03)
+
+    def backspaces(self, count: int) -> None:
+        if self.fd is None or count <= 0:
+            return
+        self._wait_ready()
+        for _ in range(count):
+            self._tap(KEY_BACKSPACE)
+
+    def type_text(self, text: str) -> None:
+        if self.fd is None or not text:
+            return
+        self._wait_ready()
+        for ch in text:
+            if ch in CHAR_MAP:
+                kc, shift = CHAR_MAP[ch]
+                self._tap(kc, shift)
+            else:
+                self._paste_chunk(ch)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def apply_delta(typer: UInputTyper, typed: str, new_text: str) -> str:
+    lcp = 0
+    limit = min(len(typed), len(new_text))
+    while lcp < limit and typed[lcp] == new_text[lcp]:
+        lcp += 1
+    if lcp < len(typed):
+        typer.backspaces(len(typed) - lcp)
+    if lcp < len(new_text):
+        typer.type_text(new_text[lcp:])
+    return new_text
+
+
+def run_stream_worker() -> int:
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    write_state("recording")
+
+    stop_event = threading.Event()
+
+    def _on_stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGTERM, _on_stop)
+
+    typer: UInputTyper | None = None
+    stt_proc: subprocess.Popen[bytes] | None = None
+    rec_proc: subprocess.Popen[bytes] | None = None
+    err_log_fp = None
+    capture_thread: threading.Thread | None = None
+    pump_thread: threading.Thread | None = None
+    typed = ""
+    ready_dt = -1.0
+    audio_bytes = 0
+    t_start = time.monotonic()
+
+    try:
+        verify_components()
+        hide_osk_now()
+
+        # Start microphone capture immediately so OSK hides via lapis-osk-sync
+        # and no speech spoken during NPU model load is lost.
+        audio_q: queue.Queue[bytes | None] = queue.Queue()
+        rec_proc = subprocess.Popen(
+            ["parec", "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=40"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        assert rec_proc.stdout is not None
+
+        def capture_audio() -> None:
+            nonlocal audio_bytes
+            assert rec_proc is not None and rec_proc.stdout is not None
+            try:
+                rec_fd = rec_proc.stdout.fileno()
+                while not stop_event.is_set():
+                    rlist, _, _ = select.select([rec_fd], [], [], 0.05)
+                    if not rlist:
+                        continue
+                    chunk = os.read(rec_fd, 1600)  # up to 50ms of s16le 16kHz mono
+                    if not chunk:
+                        break
+                    audio_bytes += len(chunk)
+                    audio_q.put(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    rec_proc.terminate()
+                except OSError:
+                    pass
+                audio_q.put(None)
+
+        capture_thread = threading.Thread(target=capture_audio, daemon=True)
+        capture_thread.start()
+
+        typer = UInputTyper()
+        if typer.fd is None:
+            log_line("WARN: /dev/uinput unavailable; live typing disabled")
+
+        err_log_fp = open(ERR_LOG_FILE, "wb")
+        stt_proc = subprocess.Popen(
+            stream_cmd(),
+            env=npu_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_log_fp,
+            bufsize=0,
+        )
+        assert stt_proc.stdin is not None and stt_proc.stdout is not None
+        reader = UnbufferedLineReader(stt_proc.stdout.fileno())
+
+        # Wait for NPU HTP v75 context load (READY) without buffered select deadlock.
+        ready = False
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not stop_event.is_set():
+            raw_line = reader.read_line(timeout=0.05)
+            if raw_line is None:
+                continue
+            if raw_line == b"":
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if line == "READY":
+                ready = True
+                ready_dt = time.monotonic() - t_start
+                break
+
+        if not ready:
+            if stop_event.is_set():
+                log_line(f"cancelled before READY (audio={audio_bytes}B)")
+                return 0
+            err = ""
+            try:
+                err_log_fp.flush()
+                err = ERR_LOG_FILE.read_text(encoding="utf-8", errors="replace")[-300:]
+            except OSError:
+                pass
+            raise RuntimeError(f"NPU streaming engine failed to start: {err}")
+
+        def pump_audio() -> None:
+            assert stt_proc is not None and stt_proc.stdin is not None
+            try:
+                while True:
+                    chunk = audio_q.get()
+                    if chunk is None:
+                        break
+                    stt_proc.stdin.write(chunk)
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    stt_proc.stdin.close()
+                except OSError:
+                    pass
+
+        pump_thread = threading.Thread(target=pump_audio, daemon=True)
+        pump_thread.start()
+
+        # Stream live partial updates directly into the active window as the user speaks.
+        while True:
+            if stop_event.is_set():
+                write_state("transcribing")
+            raw_line = reader.read_line(timeout=0.05)
+            if raw_line is None:
+                continue
+            if raw_line == b"":
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            text = normalize_text(payload.get("text", ""))
+            if text and text != typed:
+                typed = apply_delta(typer, typed, text)
+
+        capture_thread.join(timeout=2.0)
+        pump_thread.join(timeout=2.0)
+        stt_proc.wait(timeout=5.0)
+        summary = repr(typed) if typed else "(no speech)"
+        log_line(f"ready={ready_dt:.2f}s audio={audio_bytes}B {summary}")
+        return 0
+    except Exception as exc:
+        notify_error(str(exc))
+        log_line(f"ERROR: {exc}")
+        return 1
+    finally:
+        stop_event.set()
+        if rec_proc is not None:
+            try:
+                rec_proc.terminate()
+                rec_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    rec_proc.kill()
+                except Exception:
+                    pass
+        if capture_thread is not None:
+            capture_thread.join(timeout=1.0)
+        if pump_thread is not None:
+            pump_thread.join(timeout=1.0)
+        if stt_proc is not None and stt_proc.poll() is None:
+            try:
+                stt_proc.terminate()
+                stt_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    stt_proc.kill()
+                except Exception:
+                    pass
+        if err_log_fp is not None:
+            try:
+                err_log_fp.close()
+            except OSError:
+                pass
+        if typer is not None:
+            typer.close()
+        PID_FILE.unlink(missing_ok=True)
+        write_state("idle")
+
+
+def transcribe_wav(wav_path: Path) -> str:
+    import wave
+
+    verify_components()
+    with wave.open(str(wav_path), "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != 16000:
+            raise RuntimeError("WAV must be 16kHz mono s16le")
+        pcm = w.readframes(w.getnframes())
+
+    proc = subprocess.Popen(
+        stream_cmd(),
+        env=npu_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = proc.communicate(input=pcm, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"NPU streaming failed (rc={proc.returncode}): {err.decode('utf-8', 'replace')[-300:]}"
+        )
+    text = ""
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                payload = json.loads(line)
+                t = normalize_text(payload.get("text", ""))
+                if t:
+                    text = t
+            except json.JSONDecodeError:
+                pass
+    return text
+
+
+def start_worker() -> int:
+    worker_err_fp = open(WORKER_ERR_FILE, "wb")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--stream-worker"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=worker_err_fp,
+            start_new_session=True,
+        )
+    finally:
+        worker_err_fp.close()
+    PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
+    write_state("recording")
+    return 0
+
+
+def stop_worker() -> int:
+    pid = read_pid(PID_FILE)
+    if pid is None:
+        write_state("idle")
+        return 0
+    write_state("transcribing")
+    try:
+        os.kill(pid, signal.SIGINT)
+    except OSError:
+        PID_FILE.unlink(missing_ok=True)
+        write_state("idle")
+        return 0
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.05)
+        except OSError:
+            break
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "--toggle"
+    if cmd == "--status":
+        print(
+            json.dumps(
+                {
+                    "state": get_status(),
+                    "backend": "HTP v75 NPU (Nemotron 3.5 Streaming 320ms)",
+                }
+            )
+        )
+        return 0
+    if cmd == "--stream-worker":
+        return run_stream_worker()
+    if cmd == "--transcribe" and len(argv) > 2:
+        print(transcribe_wav(Path(argv[2])))
+        return 0
+    if cmd == "--stop":
+        return stop_worker()
+    if cmd == "--toggle":
+        if read_pid(PID_FILE) is not None:
+            return stop_worker()
+        return start_worker()
+    sys.stderr.write(f"Usage: {argv[0]} [--toggle|--stop|--status|--transcribe <wav>]\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

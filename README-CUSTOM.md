@@ -17,6 +17,14 @@ All changes are staged generically via `lapis-endeavouros-builder/stage-custom-t
   - Custom plugin at `/usr/local/lib/qt6/plugins/ksystemstats/ksystemstats_plugin_gpu.so` (source in `lapis-endeavouros-builder/src/ksystemstats-adreno/`), loaded via `/etc/systemd/user/plasma-ksystemstats.service.d/adreno-gpu.conf`.
   - Reports live GPU usage (`drm-engine-gpu`), memory used/total (`drm-resident-memory` / `drm-total-memory`), core clock (`devfreq/3d00000.gpu/cur_freq`), and temperature (`gpuss*-thermal`).
 - **Auto-brightness default:** off by default with the full 15-point Android curve still seeded (re-enable anytime with `lapis-kwin-autobright on` or Display Settings).
+- **Shutdown hang safeguards:**
+  - `DefaultTimeoutStopSec=15s` in `/etc/systemd/system.conf.d/10-shutdown-timeout.conf` and `/etc/systemd/user.conf.d/10-shutdown-timeout.conf`.
+  - `JobTimeoutSec=45s` with `poweroff-force` / `reboot-force` in `/etc/systemd/system/{poweroff,reboot}.target.d/10-force-timeout.conf`.
+- **SDDM idle auto-poweroff on battery (`lapis-sddm-idle`):** automatically powers off after 5 minutes if sitting at the login screen on battery (`Discharging`) with no active user session (enabled via `lapis-sddm-idle.service`).
+- **Offline Hexagon HTP v75 NPU live-streaming Speech-to-Text (`lapis-npu-stt`):**
+  - Strictly NPU-only (`--provider=qnn`, zero CPU fallback), loads on demand when dictation starts (`0 MiB` RAM / `0 W` idle), buffers microphone audio immediately while loading so early words are never lost, and streams live partial updates via `/dev/uinput`.
+  - Includes udev rule `70-qcom-fastrpc-cdsp.rules`, panel widget `org.lapis.npu-stt`, and sources under `lapis-endeavouros-builder/src/npu-stt/` (`fastrpc_shim.c` + `lapis_npu_stream.cc`).
+  - *Note:* QAIRT runtime libraries and quantized model binaries (`sherpa-onnx-qnn-SM8650-binary-nemotron-3.5-asr-streaming-0.6b-320ms`) are not committed to git; place them under `~/.local/opt/qairt/` and `~/.local/share/lapis-npu-stt/models/` (with `/usr/lib/dsp/cdsp/` symlinks to the device's `fastrpc_shell_unsigned_3` and QAIRT v75 skels).
 - **Auth polish:**
   - SDDM boot screen uses **password only** (no fingerprint button on boot).
   - `sudo` supports **fingerprint** with password fallback (`timeout=10`).
@@ -30,8 +38,9 @@ All changes are staged generically via `lapis-endeavouros-builder/stage-custom-t
     ```
 - **KWin left/right pair-cycling Split Screen (`lapis-split-screen`)** and **Moonlight focus/launch unit (`lapis-moonlight.service`)**.
 - **Moonlight KWin rule (`/etc/skel/.config/kwinrulesrc`):** `Ignore global shortcuts = Force / Yes`.
-- **Panel/tray widgets:** compact single-icon Deskflow keyboard toggle (`org.lapis.deskflow-osk`) and Tailscale toggle (`org.lapis.tailscale-toggle`).
-- **Additional `extra` packages:** `qbittorrent`, `lmms`, `moonlight-qt`.
+- **Panel/tray widgets:** compact single-icon Deskflow keyboard toggle (`org.lapis.deskflow-osk`), Tailscale toggle (`org.lapis.tailscale-toggle`), On-Screen Keyboard toggle (`org.lapis.osk-toggle`, for RNote & XWayland apps), and offline NPU Dictation toggle (`org.lapis.npu-stt`).
+- **On-Screen Keyboard sync (`lapis-osk-sync`):** always restores automatic mode when detaching the folio keyboard and suppresses the OSK during active microphone recording (`pactl list source-outputs short`) without reopening it when recording ends.
+- **Additional `extra` packages:** `qbittorrent`, `lmms`, `moonlight-qt`, `vlc-plugin-ffmpeg`, `vlc-plugin-freetype`, `vlc-plugin-ass`, `vlc-plugin-dca`.
 
 ## Building
 Same as upstream:
